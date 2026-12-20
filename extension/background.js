@@ -2254,7 +2254,14 @@ const toolHandlers = {
     if (!recording_id)
       return { content: [{ type: "text", text: "recording_id is required." }] };
 
-    const apiKey = await getApiKey();
+    const { openai_api_key, stt_engine, freellm_api_url, freellm_api_key } = await chrome.storage.local.get(["openai_api_key", "stt_engine", "freellm_api_url", "freellm_api_key"]);
+    const engine = stt_engine || "openai";
+    // Pick the key and (for FreeLLMAPI) the base URL matching the chosen engine.
+    const apiKey = engine === "freellm" ? (freellm_api_key || "") : (openai_api_key || "");
+    const baseUrl = engine === "freellm" ? (freellm_api_url || "") : undefined;
+    if (engine === "freellm" && !baseUrl) {
+      return { content: [{ type: "text", text: "Cannot retranscribe: FreeLLMAPI URL is missing in options." }] };
+    }
     // The offscreen document owns the durable audio buffer; make sure it's alive
     // before asking it to retranscribe, or the message is dropped (res undefined).
     await ensureOffscreen();
@@ -2263,6 +2270,7 @@ const toolHandlers = {
       cmd: "retranscribe",
       recording_id,
       apiKey,
+      baseUrl,
     });
     if (!res || !res.ok) {
       return { content: [{ type: "text", text: res?.error || "retranscription failed." }] };
@@ -2904,14 +2912,27 @@ async function startRecording() {
   // Boot feedback at the INSTANT of the click — before the key validation
   // network call — so the icon never looks dead after a press.
   setProcessingBadge("Starting… validating key and warming up the microphone");
-  const apiKey = await getApiKey();
-  const v = await validateKey(apiKey);
-  if (!v.ok) {
-    // Surface via badge + a notification-free options nudge.
-    chrome.action.setTitle({ title: `Cannot record: ${v.error}` });
-    setBadge(false);
-    return { ok: false, error: v.error };
-  }
+    const settings = await chrome.storage.local.get(["openai_api_key", "stt_engine", "freellm_api_url", "freellm_api_key"]);
+    const apiKey = settings.openai_api_key || "";
+    const engine = settings.stt_engine || "openai";
+    const freellmUrl = settings.freellm_api_url || "";
+    const freellmKey = settings.freellm_api_key || "";
+
+    if (engine === "freellm") {
+      if (!freellmUrl) {
+        chrome.action.setTitle({ title: "Cannot record: FreeLLMAPI URL is missing in options." });
+        setBadge(false);
+        chrome.runtime.openOptionsPage();
+        return { ok: false, error: "FreeLLMAPI URL is missing in options." };
+      }
+    } else {
+      const v = await validateKey(apiKey);
+      if (!v.ok) {
+        chrome.action.setTitle({ title: `Cannot record: ${v.error}` });
+        setBadge(false);
+        return { ok: false, error: v.error };
+      }
+    }
   await ensureOffscreen();
   recorder.recordingId = newRecordingId();
   recorder.startedAt = Date.now();
@@ -2926,7 +2947,8 @@ async function startRecording() {
     cmd: "start",
     recording_id: recorder.recordingId,
     started_at: recorder.startedAt,
-    apiKey,
+    apiKey: engine === "freellm" ? freellmKey : apiKey,
+    baseUrl: engine === "freellm" ? freellmUrl : undefined,
     url0
   });
   // Split-brain heal: the offscreen doc already has a live session (we lost

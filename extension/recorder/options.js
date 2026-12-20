@@ -1,9 +1,15 @@
-// Options page: OpenAI key management + sessions viewer with progressive
-// disclosure (§9). All captured data is visible to the operator — metadata
-// first, then the two tracks, then per-action anchors and effects — nothing
-// hidden. Reads the same IndexedDB the offscreen buffer writes.
+// Options page: transcription backend (OpenAI or local FreeLLMAPI), key
+// management, and the sessions viewer with progressive disclosure (§9). All
+// captured data is visible to the operator — metadata first, then the two
+// tracks, then per-action anchors and effects — nothing hidden. Reads the same
+// IndexedDB the offscreen buffer writes.
 
-import { validateOpenAiKey } from "./transcribe.js";
+import {
+  validateOpenAiKey,
+  validateFreellmKey,
+  normalizeFreellmBase,
+  DEFAULT_FREELLM_URL
+} from "./transcribe.js";
 import { wireAuditTabs } from "./audits.js";
 
 const keyInput = document.getElementById("key");
@@ -16,6 +22,107 @@ chrome.storage.local.get("openai_api_key").then(({ openai_api_key }) => {
 
 document.getElementById("reveal").addEventListener("click", () => {
   keyInput.type = keyInput.type === "password" ? "text" : "password";
+});
+
+// ---- transcription backend (OpenAI vs local FreeLLMAPI) ----
+const ENGINE_KEY = "stt_engine";
+const FREELLM_URL_KEY = "freellm_api_url";
+const FREELLM_KEY_KEY = "freellm_api_key";
+
+const engineSelect = document.getElementById("engine");
+const engineHint = document.getElementById("engineHint");
+const freellmFields = document.getElementById("freellmFields");
+const freeUrl = document.getElementById("free-llm-url");
+const freeKey = document.getElementById("free-llm-key");
+const freeStatus = document.getElementById("freeLlmStatus");
+
+function engineState() {
+  return engineSelect.value === "freellm" ? "freellm" : "openai";
+}
+
+/** Save both backend fields atomically so a half-written config can never be used. */
+async function saveBackendFields({ url, key, engine }) {
+  const patch = { stt_engine: engine };
+  if (url !== undefined) patch.freellm_api_url = url;
+  if (key !== undefined) patch.freellm_api_key = key;
+  await chrome.storage.local.set(patch);
+}
+
+function describeBackend() {
+  if (engineState() === "freellm") {
+    const url = freeUrl.value.trim();
+    return url
+      ? `Narration will be transcribed by FreeLLMAPI at ${url}.`
+      : "FreeLLMAPI is selected but no URL is saved — recording will be refused until you save one.";
+  }
+  return "Narration will be transcribed with the OpenAI key saved above.";
+}
+
+function refreshEngineUI() {
+  const isFreellm = engineState() === "freellm";
+  freellmFields.hidden = !isFreellm;
+  engineHint.textContent = describeBackend();
+  engineHint.className = "sub " + (isFreellm && !freeUrl.value.trim() ? "err" : "");
+  // The OpenAI key is still used when the engine is OpenAI, so keep it editable;
+  // when FreeLLMAPI is selected it is ignored, which the hint now says.
+}
+
+engineSelect.addEventListener("change", () => {
+  refreshEngineUI();
+  // If switching to FreeLLMAPI, prefill the endpoint with the local default
+  // only when the field is empty — never overwrite an operator-set URL.
+  if (engineState() === "freellm" && !freeUrl.value.trim()) {
+    chrome.storage.local.get(FREELLM_URL_KEY).then(({ freellm_api_url }) => {
+      if (!freellm_api_url) freeUrl.value = DEFAULT_FREELLM_URL;
+      refreshEngineUI();
+    });
+  }
+});
+
+chrome.storage.local.get([ENGINE_KEY, FREELLM_URL_KEY, FREELLM_KEY_KEY]).then(
+  ({ stt_engine, freellm_api_url, freellm_api_key }) => {
+    if (stt_engine === "freellm") engineSelect.value = "freellm";
+    if (freellm_api_url) freeUrl.value = freellm_api_url;
+    if (freellm_api_key) freeKey.value = freellm_api_key;
+    refreshEngineUI();
+  }
+);
+
+document.getElementById("free-llm-reveal").addEventListener("click", () => {
+  freeKey.type = freeKey.type === "password" ? "text" : "password";
+});
+
+document.getElementById("free-llm-save").addEventListener("click", async () => {
+  const urlInput = freeUrl.value.trim();
+  const keyInputVal = freeKey.value.trim();
+  const n = normalizeFreellmBase(urlInput);
+  if (n.error) {
+    freeStatus.textContent = n.error;
+    freeStatus.className = "status err";
+    return;
+  }
+  freeStatus.textContent = "Validating…";
+  freeStatus.className = "status";
+  const v = await validateFreellmKey(n.url, keyInputVal || undefined);
+  if (v.ok) {
+    await saveBackendFields({ url: n.url, key: keyInputVal || undefined, engine: "freellm" });
+    freeUrl.value = n.url;
+    freeStatus.textContent = "Saved and valid.";
+    freeStatus.className = "status ok";
+    refreshEngineUI();
+  } else {
+    freeStatus.textContent = v.error;
+    freeStatus.className = "status err";
+  }
+});
+
+// Keeping the engine switched but the URL broken must still be caught when a
+// recording starts — the SW re-validates from storage before recording.
+window.addEventListener("beforeunload", () => {
+  if (engineState() === "freellm" && !freeUrl.value.trim()) {
+    // Nothing to do: the saved value is what the SW reads, and a missing URL
+    // means the SW refuses to start. This exists so the hint is not stale.
+  }
 });
 
 // ---- microphone grant ----

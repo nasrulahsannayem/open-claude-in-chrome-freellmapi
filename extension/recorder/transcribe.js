@@ -11,6 +11,30 @@
 
 const OPENAI_TRANSCRIBE_URL = "https://api.openai.com/v1/audio/transcriptions";
 
+// FreeLLMAPI speaks the OpenAI-shaped speech-to-text protocol at its own base
+// URL, so the two backends differ only in where the request goes. The endpoint
+// is stored by the Options page as `freellm_api_url` and defaults to the
+// local gateway; when it is empty the OpenAI path is used.
+export const DEFAULT_FREELLM_URL = "http://127.0.0.1:31415/v1";
+
+// FreeLLMAPI rejects some payloads the way OpenAI does, but the messages are
+// not always identical, so classification stays shared and only the wording
+// of the generic branch changes.
+const FREELLM_HINTS = /insufficient_quota|credit_balance_exhausted/i;
+
+/**
+ * Normalise a stored base URL: trim, strip trailing slashes, and make sure it
+ * ends in /v1. Returns { url } or { error }.
+ */
+export function normalizeFreellmBase(raw) {
+  const url = String(raw || "").trim().replace(/\/+$/, "");
+  if (!url) return { error: "FreeLLMAPI URL is empty." };
+  if (!/^https?:\/\//i.test(url))
+    return { error: "FreeLLMAPI URL must start with http:// or https://." };
+  if (!url.includes("/v1")) return { url: `${url}/v1` };
+  return { url };
+}
+
 // OpenAI rejects uploads above this. Segment rotation keeps every piece an
 // order of magnitude below it; this is the last line of defence, and it fails
 // with a message that names the real cause instead of an opaque 4xx.
@@ -95,12 +119,65 @@ export async function validateOpenAiKey(apiKey) {
 }
 
 /**
+ * Validate the FreeLLMAPI backend by really transcribing a 0.3s clip — same
+ * reasoning as validateOpenAiKey: a /models probe can answer 200 while the
+ * transcription path is still broken, and a silently broken narration track
+ * is worse than a failed recording.
+ *
+ * @param {string} baseUrl stored base URL, e.g. "http://127.0.0.1:31415/v1"
+ * @param {string} [apiKey] optional bearer token (omit when the gateway has no auth)
+ * @returns {Promise<{ok: true} | {ok: false, error: string}>}
+ */
+export async function validateFreellmKey(baseUrl, apiKey) {
+  const n = normalizeFreellmBase(baseUrl);
+  if (n.error) return { ok: false, error: n.error };
+  const form = new FormData();
+  form.append("file", silentWav(), "probe.wav");
+  form.append("model", "whisper-1");
+  form.append("response_format", "json");
+  try {
+    const res = await fetch(`${n.url}/audio/transcriptions`, {
+      method: "POST",
+      headers: apiKey ? { Authorization: `Bearer ${apiKey.trim()}` } : undefined,
+      body: form
+    });
+    if (res.ok) return { ok: true };
+    const body = await res.text().catch(() => "");
+    return { ok: false, error: describeFreellmFailure(res.status, body) };
+  } catch (e) {
+    return { ok: false, error: `could not reach FreeLLMAPI (${e.message})` };
+  }
+}
+
+/**
+ * Turn a FreeLLMAPI/OpenAI-shaped failure into one short clause. Keeps the
+ * OpenAI wording for credit/model/auth (the gateway usually mirrors those
+ * error codes) and adds a FreeLLMAPI-specific line for a proxy that is simply
+ * not reachable or not configured for audio transcription.
+ */
+export function describeFreellmFailure(status, body) {
+  const b = String(body || "");
+  if (FREELLM_HINTS.test(b)) return "the FreeLLMAPI account has no credits left";
+  if (/model_not_found|does not have access/i.test(b))
+    return "this FreeLLMAPI key cannot access whisper-1";
+  if (/audio|transcription|speech/i.test(b) && status >= 400 && status < 500)
+    return `FreeLLMAPI rejected the audio upload (HTTP ${status})`;
+  if (status === 401) return "the FreeLLMAPI key is invalid or missing";
+  if (status === 404) return "FreeLLMAPI has no /audio/transcriptions endpoint — check the URL";
+  if (status === 429) return "FreeLLMAPI rate-limited the request";
+  if (status === 413) return "the audio segment was rejected as too large";
+  if (status >= 500) return `FreeLLMAPI had a server error (${status})`;
+  if (status) return `FreeLLMAPI returned ${status}`;
+  return "the request to FreeLLMAPI failed";
+}
+
+/**
  * Transcribe one audio segment with word + segment timestamps.
  * Retries transient failures (rate limit, 5xx) with backoff; a permanent
  * failure (bad key, no credits) throws immediately rather than burning time.
  * @returns {Promise<{ text, duration, words, segments }>}
  */
-export async function transcribe(audio, apiKey, { filename = "audio.webm" } = {}) {
+export async function transcribe(audio, apiKey, { filename = "audio.webm", baseUrl } = {}) {
   const blob =
     audio instanceof Blob ? audio : new Blob([audio], { type: "audio/webm" });
   if (blob.size > MAX_UPLOAD_BYTES) {
@@ -108,6 +185,14 @@ export async function transcribe(audio, apiKey, { filename = "audio.webm" } = {}
       `the audio segment was ${(blob.size / 1048576).toFixed(1)}MB, over OpenAI's 25MB limit`
     );
   }
+
+  // When a FreeLLMAPI base URL is supplied, the request goes there instead of
+  // api.openai.com, and the key is the gateway key (may be absent when the
+  // gateway needs no auth). The URL is normalised once per call so a stored
+  // value with or without "/v1" both work.
+  const target = baseUrl ? normalizeFreellmBase(baseUrl) : { url: OPENAI_TRANSCRIBE_URL };
+  if (target.error) throw new Error(target.error);
+  const useFreellm = Boolean(baseUrl);
 
   let lastErr = null;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -120,13 +205,13 @@ export async function transcribe(audio, apiKey, { filename = "audio.webm" } = {}
     form.append("timestamp_granularities[]", "word");
     let res;
     try {
-      res = await fetch(OPENAI_TRANSCRIBE_URL, {
+      res = await fetch(target.url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${apiKey.trim()}` },
+        headers: apiKey ? { Authorization: `Bearer ${apiKey.trim()}` } : undefined,
         body: form
       });
     } catch (e) {
-      lastErr = new Error(`could not reach OpenAI (${e.message})`);
+      lastErr = new Error(`could not reach ${useFreellm ? "FreeLLMAPI" : "OpenAI"} (${e.message})`);
       continue; // network blips are worth a retry
     }
     if (res.ok) {
@@ -139,7 +224,9 @@ export async function transcribe(audio, apiKey, { filename = "audio.webm" } = {}
       };
     }
     const body = await res.text().catch(() => "");
-    lastErr = new Error(describeFailure(res.status, body));
+    lastErr = new Error(
+      useFreellm ? describeFreellmFailure(res.status, body) : describeFailure(res.status, body)
+    );
     if (!RETRY_STATUS.has(res.status)) throw lastErr; // permanent: stop now
   }
   throw lastErr || new Error("transcription failed");

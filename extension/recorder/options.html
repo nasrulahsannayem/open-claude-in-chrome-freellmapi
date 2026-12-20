@@ -15,7 +15,11 @@
   h2{font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:28px 0 10px;font-weight:600}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
   label{display:block;font-weight:600;margin-bottom:6px}
-  input[type=password],input[type=text]{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);font:inherit}
+  input[type=password],input[type=text],select{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink);font:inherit}
+  select{cursor:pointer}
+  select:disabled{opacity:.6;cursor:not-allowed}
+  .engine-box[hidden]{display:none}
+  .engine-box .sub{margin:8px 0 0}
   .row{display:flex;gap:8px;align-items:center;margin-top:10px}
   button{padding:8px 14px;border:1px solid var(--line);border-radius:7px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
   button.sec{background:transparent;color:var(--ink)}
@@ -176,6 +180,33 @@
       <button id="reveal" class="sec" type="button">Show</button>
       <span id="keyStatus" class="status"></span>
     </div>
+  </div>
+
+  <h2>Speech-to-text engine</h2>
+  <div class="card">
+    <label for="engine">Narration transcription backend</label>
+    <select id="engine">
+      <option value="openai">OpenAI Whisper API (cloud)</option>
+      <option value="freellm">FreeLLMAPI (local)</option>
+    </select>
+    <p class="sub" id="engineHint" style="margin:8px 0 0"></p>
+    <div id="freellmFields">
+      <label for="free-llm-url" style="margin-top:12px">FreeLLMAPI endpoint URL</label>
+      <input id="free-llm-url" type="text" placeholder="http://127.0.0.1:31415/v1" autocomplete="off" spellcheck="false">
+      <label for="free-llm-key" style="margin-top:8px">FreeLLMAPI key (optional if no auth)</label>
+      <div class="row">
+        <input id="free-llm-key" type="password" placeholder="freellmapi-..." autocomplete="off" style="flex:1">
+        <button id="free-llm-reveal" class="sec" type="button">Show</button>
+      </div>
+      <div class="row">
+        <button id="free-llm-save">Save &amp; validate</button>
+        <span id="freeLlmStatus" class="status"></span>
+      </div>
+    </div>
+    <p class="sub" style="margin:10px 0 0">
+      When the engine is FreeLLMAPI, the OpenAI key above is ignored. The URL must end in
+      <code>/v1</code> — the recorder appends <code>/audio/transcriptions</code>.
+    </p>
   </div>
 
   <h2>Microphone</h2>

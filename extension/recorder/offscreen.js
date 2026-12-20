@@ -184,6 +184,7 @@ async function startRecording(cmd) {
     started_at: cmd.started_at, // epoch ms — shared clock zero
     segments: [],
     apiKey: cmd.apiKey,
+    baseUrl: cmd.baseUrl || null,
     url0: cmd.url0 || null
   };
 
@@ -311,6 +312,7 @@ async function stopRecording() {
   pendingStop = {
     recording_id: s.recording_id,
     apiKey: s.apiKey,
+    baseUrl: s.baseUrl || null,
     trace,
     segBlobs,
     imageRows
@@ -366,9 +368,9 @@ function audioSlice(msg) {
 // nothing around it — a failure is a hole, never a drift.
 async function transcribeRecording() {
   if (!pendingStop) return { ok: false, error: "nothing to transcribe" };
-  const { trace, segBlobs, apiKey, recording_id, imageRows } = pendingStop;
+  const { trace, segBlobs, apiKey, baseUrl, recording_id, imageRows } = pendingStop;
 
-  const { status } = await runTranscription(segBlobs, apiKey, trace);
+  const { status } = await runTranscription(segBlobs, apiKey, trace, baseUrl);
 
   await writeSessionRecord(pendingStop, status);
   pendingStop = null;
@@ -385,13 +387,13 @@ async function transcribeRecording() {
 // clock, and fold statuses into the trace. Used at stop (in-memory segBlobs)
 // and on retry (segments rebuilt from IndexedDB). Only mutates the passed
 // trace — persistence is the caller's job.
-async function runTranscription(segBlobs, apiKey, trace) {
+async function runTranscription(segBlobs, apiKey, trace, baseUrl) {
   const segStatuses = [];
   let cognitive = [];
   for (const seg of segBlobs) {
     const t0 = seg.startEpoch - trace.started_at;
     try {
-      const r = await transcribe(seg.blob, apiKey, { filename: `${seg.index}.webm` });
+      const r = await transcribe(seg.blob, apiKey, { filename: `${seg.index}.webm`, baseUrl });
       cognitive = cognitive.concat(
         segmentsToCognitive(r.segments, seg.startEpoch, trace.started_at)
       );
@@ -420,7 +422,7 @@ async function runTranscription(segBlobs, apiKey, trace) {
 // The durable segment bytes live in IndexedDB until the next recording starts,
 // and the per-segment epoch anchors persisted in the session record map them
 // onto the same shared clock. The SW writes the patched trace to disk.
-async function retranscribe(recording_id, apiKey) {
+async function retranscribe(recording_id, apiKey, baseUrl) {
   db = db || (await openDb());
   const row = await getRow("sessions", recording_id);
   if (!row || !row.trace) return { ok: false, error: "no such recording" };
@@ -451,7 +453,7 @@ async function retranscribe(recording_id, apiKey) {
     return { ok: false, error: "no audio segments remain (a newer recording cleared them)" };
 
   const trace = row.trace;
-  const { status } = await runTranscription(segBlobs, apiKey, trace);
+  const { status } = await runTranscription(segBlobs, apiKey, trace, baseUrl || null);
   row.trace = trace;
   row.transcriptStatus = status;
   row.utterances = (trace.cognitive || []).length;
@@ -473,12 +475,13 @@ async function retranscribe(recording_id, apiKey) {
 // the transcript result — so the list is never missing a saved recording.
 async function writeSessionRecord(p, status) {
   db = db || (await openDb());
-  const { trace, segBlobs, imageRows, recording_id } = p;
+  const { trace, segBlobs, imageRows, recording_id, baseUrl } = p;
   await putRecord("sessions", {
     recording_id,
     started_at: trace.started_at,
     ended_at: trace.ended_at,
     url0: trace.url0,
+    baseUrl,
     events: (trace.behavior || []).length,
     utterances: (trace.cognitive || []).length,
     transcriptStatus: status,
@@ -550,7 +553,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       else if (msg.cmd === "stop") sendResponse(await stopRecording());
       else if (msg.cmd === "audio_slice") sendResponse(await audioSlice(msg));
       else if (msg.cmd === "transcribe") sendResponse(await transcribeRecording());
-      else if (msg.cmd === "retranscribe") sendResponse(await retranscribe(msg.recording_id, msg.apiKey));
+      else if (msg.cmd === "retranscribe") sendResponse(await retranscribe(msg.recording_id, msg.apiKey, msg.baseUrl || null));
       else if (msg.cmd === "copy") sendResponse(copyText(msg.text));
       else if (msg.cmd === "set_path") {
         db = db || (await openDb());
